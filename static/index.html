@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<!-- index.html - the Auto Clipper browser interface (no build step, no external libraries) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auto Clipper</title>
+<style>
+  :root { --bg:#14151a; --card:#1e2028; --line:#2c2f3a; --text:#eceef4; --dim:#9aa0b4; --accent:#ffe500; --ok:#3ddc97; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 18px 80px; }
+  h1 { font-size:26px; margin:0 0 4px; } h1 span { color:var(--accent); }
+  p.sub { color:var(--dim); margin:0 0 22px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  .drop { border:2px dashed var(--line); border-radius:12px; padding:34px 16px; text-align:center; cursor:pointer; color:var(--dim); }
+  .drop.over, .drop:hover { border-color:var(--accent); color:var(--text); }
+  .drop b { color:var(--text); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; margin-top:14px; }
+  label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  input[type=text], input[type=number], select, textarea { width:100%; background:#14151a; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; }
+  textarea { resize:vertical; min-height:56px; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; margin-top:12px; }
+  .row label { display:flex; align-items:center; gap:6px; color:var(--text); font-size:14px; margin:0; }
+  button { background:var(--accent); color:#111; border:0; border-radius:10px; padding:10px 18px; font:600 15px inherit; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  a.btn { display:inline-block; background:var(--ok); color:#06210f; padding:10px 18px; border-radius:10px; font-weight:600; text-decoration:none; }
+  .bar { height:8px; background:#14151a; border-radius:6px; overflow:hidden; margin:10px 0 6px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .3s; }
+  .msg { color:var(--dim); font-size:14px; }
+  .err { color:var(--bad); white-space:pre-wrap; }
+  .hide { display:none; }
+  .clip h3 { margin:0 0 4px; font-size:18px; }
+  .tags { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0 10px; }
+  .tag { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); color:var(--dim); }
+  .tag.ok { color:var(--ok); border-color:var(--ok); } .tag.warn { color:var(--accent); border-color:var(--accent); }
+  .units { max-height:300px; overflow:auto; border:1px solid var(--line); border-radius:10px; margin:10px 0; }
+  .u { display:flex; gap:10px; padding:7px 10px; border-bottom:1px solid var(--line); font-size:14px; cursor:pointer; }
+  .u:last-child { border-bottom:0; } .u.off { color:#667; text-decoration:line-through; background:#181a20; }
+  .u input { margin-top:4px; flex:none; } .u small { color:var(--dim); flex:none; width:38px; text-align:right; }
+  .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  video { width:100%; max-width:300px; border-radius:12px; background:#000; display:block; margin-top:12px; }
+  .note { color:var(--dim); font-size:13px; margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Auto <span>Clipper</span></h1>
+  <p class="sub">Upload a video. Get tight, captioned 9:16 clips. Everything runs on your computer and nothing is uploaded anywhere.</p>
+
+  <section class="card hide" id="sys">
+    <b id="sysTitle">One-time setup</b>
+    <div class="msg" id="sysMsg" style="margin:6px 0 10px"></div>
+    <div class="bar hide" id="sysBar"><div id="sysFill"></div></div>
+    <button id="sysBtn"></button>
+  </section>
+
+  <section class="card" id="setup">
+    <div class="drop" id="drop"><b id="dropText">Click to choose a video</b><br>or drag and drop it here</div>
+    <input type="file" id="file" accept="video/*,.mkv,.mov,.mp4,.webm" class="hide">
+
+    <div class="grid">
+      <div><label>Number of clips</label><input type="number" id="num_clips" value="3" min="1" max="10"></div>
+      <div><label>Shortest clip (seconds)</label><input type="number" id="min_seconds" value="20" min="5" max="120"></div>
+      <div><label>Longest clip (seconds)</label><input type="number" id="max_seconds" value="50" min="10" max="180"></div>
+      <div><label>Spoken language</label>
+        <select id="language"><option value="auto">Auto-detect</option><option value="en">English</option><option value="ur">Urdu</option><option value="ar">Arabic</option><option value="hi">Hindi</option><option value="fr">French</option><option value="es">Spanish</option></select></div>
+    </div>
+    <div style="margin-top:12px"><label>What should the clips focus on? (your instructions)</label>
+      <textarea id="instructions">Prefer moments with a strong opinion, a surprising fact, or a story with a payoff.</textarea></div>
+    <div class="grid">
+      <div><label>Caption highlight colour</label><input type="text" id="highlight_color" value="FFE500"></div>
+      <div><label>Caption size</label><input type="number" id="caption_size" value="90" min="30" max="140"></div>
+      <div><label>Words per caption line</label><input type="number" id="caption_words_per_line" value="3" min="1" max="6"></div>
+      <div><label>Local AI model (Ollama)</label><input type="text" id="llm_model" value="qwen2.5:7b"></div>
+      <div><label>Effects (zoom, flash, sound)</label>
+        <select id="effects"><option value="auto">Auto: match the video's tone</option><option value="calm">Calm (almost none)</option><option value="medium">Medium</option><option value="high">High energy</option><option value="off">Off</option></select></div>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="captions" checked> Burn in captions</label>
+      <label><input type="checkbox" id="face_tracking" checked> Follow the speaker's face</label>
+      <label><input type="checkbox" id="caption_uppercase" checked> UPPERCASE captions</label>
+
+    </div>
+    <div style="margin-top:16px"><button id="go" disabled>Find the best clips</button></div>
+  </section>
+
+  <section class="card hide" id="progress">
+    <div id="stage"><b>Working...</b></div>
+    <div class="bar"><div id="fill"></div></div>
+    <div class="msg" id="pmsg"></div>
+    <div class="note">The first run downloads the speech model (a few hundred MB to 3 GB). Long videos take a while on a CPU. Keep this tab open.</div>
+  </section>
+
+  <section class="card hide" id="errbox"><div class="err" id="err"></div><div style="margin-top:12px"><button class="ghost" id="again">Start over</button></div></section>
+
+  <section id="results" class="hide">
+    <div class="msg" id="summary" style="margin-bottom:12px"></div>
+    <div id="clips"></div>
+    <button class="ghost" id="again2">Start over with another video</button>
+  </section>
+</main>
+
+<script>
+// ---- small helpers
+const $ = id => document.getElementById(id);
+let jobId = null, poll = null, chosen = null, JOB = null;
+const picks = {};          // clip index -> Set of ticked unit ids
+const shown = {};          // clip index -> true once its card has been built
+
+function show(id, on) { $(id).classList.toggle("hide", !on); }
+function esc(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+// ---- first-run check: is the local AI (Ollama + model) ready?
+let sysReady = false, sysTimer = null;
+async function checkSystem() {
+  let r;
+  try { r = await (await fetch("/api/system")).json(); } catch (e) { return; }
+  sysReady = r.ready;
+  show("sys", !r.ready);
+  $("go").dataset.blocked = r.ready ? "" : "1";
+  refreshGo();
+  if (r.ready) { clearInterval(sysTimer); sysTimer = null; return; }
+  const btn = $("sysBtn"), bar = $("sysBar");
+  bar.classList.add("hide");
+  if (!r.installed) {
+    $("sysTitle").textContent = "Step 1 of 2: install the AI helper";
+    $("sysMsg").textContent = "Auto Clipper uses a free helper called Ollama to understand your videos. Install it (drag it to Applications, open it once), then come back here. This page updates by itself.";
+    btn.textContent = "Get Ollama"; btn.disabled = false;
+    btn.onclick = () => fetch("/api/open-ollama-site", {method: "POST"});
+  } else if (!r.running) {
+    $("sysTitle").textContent = "Step 1 of 2: start the AI helper";
+    $("sysMsg").textContent = "Ollama is installed but not running.";
+    btn.textContent = "Start Ollama"; btn.disabled = false;
+    btn.onclick = async () => { btn.disabled = true; btn.textContent = "Starting..."; await fetch("/api/setup/start-ollama", {method: "POST"}); checkSystem(); };
+  } else {
+    $("sysTitle").textContent = "Step 2 of 2: download the AI model";
+    const s = r.setup;
+    if (s.status === "pulling") {
+      bar.classList.remove("hide"); $("sysFill").style.width = (s.progress * 100) + "%";
+      $("sysMsg").textContent = s.message; btn.textContent = "Downloading..."; btn.disabled = true;
+    } else {
+      $("sysMsg").textContent = (s.status === "error" ? s.message + " " : "") + "One-time download of the AI model (" + r.model_name + ", about 5 GB). Keep the app open.";
+      btn.textContent = "Download AI model"; btn.disabled = false;
+      btn.onclick = async () => { btn.disabled = true; await fetch("/api/setup/pull", {method: "POST"}); checkSystem(); };
+    }
+  }
+}
+function refreshGo() { $("go").disabled = !chosen || $("go").dataset.blocked === "1"; }
+checkSystem(); sysTimer = setInterval(checkSystem, 2000);
+
+// ---- choosing a file
+const drop = $("drop"), fileInput = $("file");
+drop.onclick = () => fileInput.click();
+fileInput.onchange = () => setFile(fileInput.files[0]);
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); setFile(e.dataTransfer.files[0]); };
+function setFile(f) {
+  if (!f) return;
+  chosen = f;
+  $("dropText").textContent = f.name + "  (" + (f.size / 1048576).toFixed(0) + " MB)";
+  refreshGo();
+}
+
+function settings() {
+  const num = id => Number($(id).value), txt = id => $(id).value.trim();
+  return {
+    num_clips: num("num_clips"), min_seconds: num("min_seconds"), max_seconds: num("max_seconds"),
+    language: txt("language"), instructions: txt("instructions"), highlight_color: txt("highlight_color"),
+    caption_size: num("caption_size"), caption_words_per_line: num("caption_words_per_line"),
+    llm_model: txt("llm_model"), captions: $("captions").checked, face_tracking: $("face_tracking").checked,
+    caption_uppercase: $("caption_uppercase").checked, effects: txt("effects")
+  };
+}
+
+// ---- upload and start the job
+$("go").onclick = () => {
+  if (!chosen) return;
+  const s = settings();
+  if (s.min_seconds >= s.max_seconds) { alert("The shortest clip must be shorter than the longest."); return; }
+  const fd = new FormData();
+  fd.append("file", chosen);
+  fd.append("settings", JSON.stringify(s));
+  show("setup", false); show("progress", true); show("errbox", false);
+  $("stage").innerHTML = "<b>Uploading video...</b>"; $("fill").style.width = "0%"; $("pmsg").textContent = "";
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/upload");
+  xhr.upload.onprogress = e => { if (e.lengthComputable) { $("fill").style.width = (100 * e.loaded / e.total) + "%"; $("pmsg").textContent = "Uploading " + Math.round(100 * e.loaded / e.total) + "%"; } };
+  xhr.onload = () => {
+    if (xhr.status !== 200) return fail("Upload failed: " + xhr.responseText);
+    jobId = JSON.parse(xhr.responseText).job_id;
+    $("stage").innerHTML = "<b>Finding the best clips...</b>";
+    poll = setInterval(tick, 1000);
+  };
+  xhr.onerror = () => fail("Could not reach the app. Is the server still running?");
+  xhr.send(fd);
+};
+
+function fail(msg) { clearInterval(poll); show("progress", false); show("results", false); show("errbox", true); $("err").textContent = msg; }
+
+// ---- poll the server
+async function tick() {
+  let r;
+  try { r = await (await fetch("/api/jobs/" + jobId)).json(); } catch (e) { return; }
+  JOB = r;
+  if (r.status === "analyzing") { $("fill").style.width = (r.progress * 100) + "%"; $("pmsg").textContent = r.message; return; }
+  if (r.status === "error") return fail(r.error);
+  if (r.status === "ready") { show("progress", false); show("results", true); renderClips(r); }
+}
+
+// ---- build one card per clip (once), then only update the render status
+function renderClips(r) {
+  $("summary").textContent = r.clips.length + " clip" + (r.clips.length === 1 ? "" : "s") + " found. Untick any sentence you do not want, then render. Language: " + r.language + (r.style && r.style.energy ? ". Tone: " + r.style.theme + " (" + r.style.energy + " energy, effects scaled to match)." : ".");
+  r.clips.forEach(c => { if (!shown[c.index]) buildCard(c, r); updateRender(c.index, r.renders[String(c.index)]); });
+  const busy = Object.values(r.renders).some(x => x.status === "rendering");
+  if (!busy && poll) { clearInterval(poll); poll = null; }
+}
+
+function buildCard(c, r) {
+  shown[c.index] = true;
+  picks[c.index] = new Set(c.ids);
+  const span = []; for (let i = c.span[0]; i <= c.span[1]; i++) span.push(r.units[i]);
+  const el = document.createElement("div");
+  el.className = "card clip"; el.id = "clip" + c.index;
+  el.innerHTML = `
+    <h3>Clip ${c.index + 1}: ${esc(c.title)}</h3>
+    <div class="tags">
+      <span class="tag ${c.verified ? "ok" : "warn"}">${c.verified ? "Looks good" : "Review before posting"}</span>
+      <span class="tag">score ${c.score}/10</span><span class="tag" id="dur${c.index}"></span>
+    </div>
+    ${c.problem ? `<div class="note">Reviewer note: ${esc(c.problem)}</div>` : ""}
+    <div class="units">${span.map(u => `
+      <label class="u ${c.ids.includes(u.id) ? "" : "off"}" data-u="${u.id}">
+        <input type="checkbox" ${c.ids.includes(u.id) ? "checked" : ""}><span style="flex:1">${esc(u.text)}</span><small>${u.dur}s</small>
+      </label>`).join("")}</div>
+    <div class="actions"><button id="btn${c.index}">Render this clip</button><span class="msg" id="rmsg${c.index}"></span></div>
+    <div class="bar hide" id="rbar${c.index}"><div id="rfill${c.index}"></div></div>
+    <div id="out${c.index}"></div>`;
+  $("clips").appendChild(el);
+
+  const refresh = () => {
+    const secs = [...picks[c.index]].reduce((a, id) => a + r.units[id].dur, 0);
+    $("dur" + c.index).textContent = "about " + Math.round(secs) + "s";
+    $("btn" + c.index).disabled = picks[c.index].size === 0;
+  };
+  el.querySelectorAll(".u").forEach(row => {
+    row.querySelector("input").onchange = e => {
+      const id = Number(row.dataset.u);
+      e.target.checked ? picks[c.index].add(id) : picks[c.index].delete(id);
+      row.classList.toggle("off", !e.target.checked);
+      refresh();
+    };
+  });
+  refresh();
+  $("btn" + c.index).onclick = () => startRender(c.index);
+}
+
+async function startRender(i) {
+  $("btn" + i).disabled = true;
+  const res = await fetch(`/api/jobs/${jobId}/render/${i}`, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ids: [...picks[i]]})
+  });
+  if (!res.ok) { $("rmsg" + i).textContent = (await res.json()).detail || "Could not start."; $("btn" + i).disabled = false; return; }
+  const o = $("out" + i); delete o.dataset.done; o.innerHTML = "";     // clear the old player when re-rendering
+  if (!poll) poll = setInterval(tick, 1000);
+}
+
+function updateRender(i, st) {
+  if (!st) return;
+  const bar = $("rbar" + i), msg = $("rmsg" + i), out = $("out" + i);
+  if (st.status === "rendering") {
+    bar.classList.remove("hide"); $("rfill" + i).style.width = (st.progress * 100) + "%"; msg.textContent = st.message; $("btn" + i).disabled = true;
+  } else if (st.status === "error") {
+    bar.classList.add("hide"); msg.innerHTML = '<span class="err">' + esc(st.error) + "</span>"; $("btn" + i).disabled = picks[i].size === 0;
+  } else if (st.status === "done" && !out.dataset.done) {
+    out.dataset.done = "1"; bar.classList.add("hide"); msg.textContent = ""; $("btn" + i).disabled = false; $("btn" + i).textContent = "Render again with these changes";
+    const t = Date.now();
+    out.innerHTML = `<video controls playsinline src="/api/jobs/${jobId}/clip/${i}?t=${t}"></video>
+      <div style="margin-top:12px"><button class="save" id="save${i}">Save to Downloads</button> <span class="msg" id="saved${i}"></span></div>`;
+    $("save" + i).onclick = async () => {
+      const r = await fetch(`/api/jobs/${jobId}/save/${i}`, {method: "POST"});
+      $("saved" + i).textContent = r.ok ? "Saved in Downloads / Auto Clipper (opened in Finder)" : "Could not save the file.";
+    };
+  } else if (st.status === "done") { bar.classList.add("hide"); $("btn" + i).disabled = picks[i].size === 0; }
+}
+
+function reset() { location.reload(); }
+$("again").onclick = reset; $("again2").onclick = reset;
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+python-multipart
+numpy
+pillow
+opencv-python-headless<5
+faster-whisper
+imageio-ffmpeg
