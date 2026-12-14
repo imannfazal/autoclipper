@@ -58,7 +58,8 @@ def selftest():
     check("ffmpeg with H.264 + AAC", ffmpeg_runs)
 
     def fonts_exist():
-        for f in ("Anton-Regular.ttf", "NotoSansArabic.ttf"):
+        needed = {"NotoSansArabic.ttf"} | {f for _, f, _ in pipeline.CAPTION_FONTS.values() if f}
+        for f in sorted(needed):
             assert os.path.exists(os.path.join(pipeline.BASE, "fonts", f)), f + " missing"
     check("bundled fonts", fonts_exist)
 
