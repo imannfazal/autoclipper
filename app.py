@@ -47,6 +47,8 @@ STYLE_RANGES = {
 }
 STYLE_BOOLS = {"captions", "caption_uppercase", "caption_highlight", "caption_bg"}
 STYLE_CHOICES = {"caption_font": set(pipeline.CAPTION_FONTS), "caption_anim": {"none", "pop"}}
+OUTPUTS = {"edited", "cut"}
+FRAMINGS = {"auto", "crop", "fit"}
 STYLE_COLORS = {"highlight_color", "caption_color", "hook_color", "caption_stroke_color", "caption_bg_color"}
 
 
@@ -113,18 +115,26 @@ def run_analysis(job_id):
         job["status"], job["error"] = "error", f"Unexpected error: {e}"
 
 
-def run_render(job_id, index, ids, hook, style):
-    # stage 1 (cut) then stage 2 (layers) with the given style
+def run_render(job_id, index, ids, hook, style, output="edited", framing="auto"):
+    # edited: stage 1 (cut + reframe) then stage 2 (layers). cut: just the clean cut at the original size
     job = JOBS[job_id]
     render = job["renders"][index]
     try:
+        if output == "cut":
+            with HEAVY:
+                out = pipeline.render_cut(job["units_full"], ids, job["video"], job["dir"], f"clip_{index + 1}", job["cfg"],
+                                          new_progress(job, index))
+            render.update(file=out, ids=ids, mode="cut", base_ver=render.get("base_ver", 0) + 1,
+                          export_ver=render.get("export_ver", 0) + 1, status="done")
+            return
         with HEAVY:
             cfg = effective_cfg(job, style)
+            cfg["framing"] = framing
             base = pipeline.render_base(job["units_full"], ids, job["video"], job["dir"], f"clip_{index + 1}", cfg,
                                         new_progress(job, index, 0.0, 0.6))
             out = os.path.join(job["dir"], f"clip_{index + 1}.mp4")
             pipeline.render_final(base["base"], base["layers"], cfg, out, new_progress(job, index, 0.6, 1.0), hook=hook)
-        render.update(file=out, base=base["base"], layers=base["layers"], style=style, hook=hook, ids=ids,
+        render.update(file=out, base=base["base"], layers=base["layers"], style=style, hook=hook, ids=ids, mode="edited",
                       base_ver=render.get("base_ver", 0) + 1, export_ver=render.get("export_ver", 0) + 1, status="done")
     except pipeline.PipelineError as e:
         render["status"], render["error"] = "error", str(e)
@@ -167,6 +177,11 @@ def run_pull(model):
 def home():
     with open(os.path.join(BASE, "static", "index.html"), encoding="utf-8") as f:
         return f.read()
+
+
+@app.get("/grade.js")
+def grade_js():
+    return FileResponse(os.path.join(BASE, "static", "grade.js"), media_type="application/javascript")
 
 
 @app.get("/fonts/{name}")
@@ -217,6 +232,10 @@ async def upload(file: UploadFile = File(...), settings: str = Form("{}")):
         if k in cfg and v is not None and v != "":
             cfg[k] = type(cfg[k])(v) if not isinstance(cfg[k], bool) else bool(v)
     cfg.update(clean_style({k: user_cfg[k] for k in pipeline.STYLE_KEYS if k in user_cfg}))
+    if cfg.get("output") not in OUTPUTS:
+        cfg["output"] = "edited"
+    if cfg.get("framing") not in FRAMINGS:
+        cfg["framing"] = "auto"
 
     job_id = uuid.uuid4().hex[:10]
     job_dir = os.path.join(WORK, job_id)
@@ -242,7 +261,7 @@ def job_status(job_id: str):
         renders[str(k)] = {"status": v["status"], "progress": v["progress"], "message": v["message"],
                            "error": v.get("error", ""), "saved": v.get("saved", ""),
                            "base_ver": v.get("base_ver", 0), "export_ver": v.get("export_ver", 0),
-                           "layers": v.get("layers"), "style": v.get("style", {}), "hook": v.get("hook")}
+                           "layers": v.get("layers"), "style": v.get("style", {}), "hook": v.get("hook"), "mode": v.get("mode", "edited")}
     return {"status": job["status"], "progress": job["progress"], "message": job["message"],
             "error": job.get("error", ""), "language": job.get("language", ""), "style": job.get("style", {}),
             "style_cfg": {k: job["cfg"][k] for k in pipeline.STYLE_KEYS},
@@ -264,7 +283,9 @@ def render(job_id: str, index: int, body: dict):
         raise HTTPException(400, "Tick at least one sentence.")
     keep = {k: cur[k] for k in ("base_ver", "export_ver") if cur and k in cur}
     job["renders"][index] = {"status": "rendering", "progress": 0.0, "message": "Queued...", **keep}
-    threading.Thread(target=run_render, args=(job_id, index, ids, clean_hook(body.get("hook")), clean_style(body.get("style"))),
+    output = body.get("output") if body.get("output") in OUTPUTS else job["cfg"].get("output", "edited")
+    framing = body.get("framing") if body.get("framing") in FRAMINGS else job["cfg"].get("framing", "auto")
+    threading.Thread(target=run_render, args=(job_id, index, ids, clean_hook(body.get("hook")), clean_style(body.get("style")), output, framing),
                      daemon=True).start()
     return {"ok": True}
 
@@ -282,6 +303,22 @@ def finish(job_id: str, index: int, body: dict):
     threading.Thread(target=run_finish, args=(job_id, index, clean_hook(body.get("hook")), clean_style(body.get("style"))),
                      daemon=True).start()
     return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/meta/{index}")
+def regenerate_meta(job_id: str, index: int, body: dict):
+    # write fresh titles, captions and hashtags for a clip (uses the sentences currently ticked, if given)
+    job = JOBS.get(job_id)
+    if not job or job["status"] != "ready" or not (0 <= index < len(job["clips"])):
+        raise HTTPException(404, "Clip not found.")
+    total = len(job["units_full"])
+    ids = sorted({int(i) for i in body.get("ids", []) if 0 <= int(i) < total}) or job["clips"][index]["ids"]
+    try:
+        meta = pipeline.make_metadata(job["units_full"], ids, job["clips"][index], job["cfg"])
+    except pipeline.PipelineError as e:
+        raise HTTPException(503, str(e))
+    job["clips"][index]["meta"] = meta
+    return {"meta": meta}
 
 
 @app.get("/api/jobs/{job_id}/base/{index}")

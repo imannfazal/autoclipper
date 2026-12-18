@@ -46,6 +46,15 @@
   .u { display:flex; gap:10px; padding:7px 10px; border-bottom:1px solid var(--line); font-size:14px; cursor:pointer; }
   .u:last-child { border-bottom:0; } .u.off { color:#667; text-decoration:line-through; background:#181a20; }
   .u input { margin-top:4px; flex:none; } .u small { color:var(--dim); flex:none; width:38px; text-align:right; }
+  .optrow { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:10px 0; }
+  @media (max-width:760px) { .optrow { grid-template-columns:1fr; } }
+  details.meta { margin-top:14px; border-top:1px solid var(--line); padding-top:6px; }
+  details.meta > summary { color:var(--text); font-weight:600; }
+  .mrow { margin:10px 0; } .mrow label span { color:var(--dim); }
+  .mrow label span.over { color:var(--bad); }
+  .copyline { display:flex; gap:8px; align-items:flex-start; }
+  .copyline input, .copyline textarea { flex:1; min-width:0; }
+  .copyline button { flex:none; padding:8px 12px; font-size:13px; }
   .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
   .note { color:var(--dim); font-size:13px; margin-top:8px; }
   .hookrow { display:grid; grid-template-columns:auto 1fr 1fr; gap:8px; align-items:center; margin:8px 0; }
@@ -55,9 +64,12 @@
   .editor { display:grid; grid-template-columns:300px 1fr; gap:20px; margin-top:16px; padding-top:16px; border-top:1px solid var(--line); }
   @media (max-width:760px) { .editor { grid-template-columns:1fr; } }
   .stage { position:relative; width:300px; aspect-ratio:9/16; background:#000; border-radius:12px; overflow:hidden; }
-  .stage video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
-  .stage .vig, .stage .capt, .stage .hookt { position:absolute; pointer-events:none; }
-  .stage .vig { inset:0; }
+  .stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  .stage video.src { position:absolute; left:0; top:0; width:2px; height:2px; opacity:0; pointer-events:none; }
+  .stage .capt, .stage .hookt { position:absolute; pointer-events:none; }
+  .ctrls { display:flex; align-items:center; gap:8px; width:300px; margin-top:8px; }
+  .ctrls button { padding:6px 12px; font-size:13px; flex:none; }
+  .ctrls input[type=range] { flex:1; min-width:0; }
   .capt { left:50%; transform:translateX(-50%); text-align:center; font-family:"AC Poppins",system-ui,sans-serif; font-weight:600; color:#fff; line-height:1.5; paint-order:stroke fill; }
   .hookt { left:50%; text-align:center; white-space:nowrap; font-family:"DIN Condensed","AC Barlow","Arial Narrow",sans-serif; font-weight:700; line-height:1.05; paint-order:stroke fill; opacity:0; }
   .tabs { display:flex; gap:6px; margin-bottom:12px; }
@@ -75,7 +87,6 @@
 </style>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs id="svgdefs"></defs></svg>
 <main>
   <h1>Auto <span>Clipper</span></h1>
   <p class="sub">Upload a video. Get tight, captioned 9:16 clips, then fine-tune the look yourself. Everything runs on your computer and nothing is uploaded anywhere.</p>
@@ -101,6 +112,9 @@
     <div style="margin-top:12px"><label>What should the clips focus on? (your instructions)</label>
       <textarea id="instructions">Prefer moments with a strong opinion, a surprising fact, or a story with a payoff.</textarea></div>
 
+    <div style="margin-top:12px"><label>What do you want?</label>
+      <select id="output"><option value="edited">Finished 9:16 clips (reframed, captions, hook, effects)</option><option value="cut">Just the best clips, cleanly cut (original size, no editing)</option></select></div>
+
     <details>
       <summary>Starting look (you can fine-tune each clip after it is cut)</summary>
       <div class="grid">
@@ -114,6 +128,8 @@
         <div><label>Hook stays for (seconds)</label><input type="number" id="hook_seconds" value="2.5" min="1" max="8" step="0.5"></div>
         <div><label>Effects (zoom, flash, sound)</label>
           <select id="effects"><option value="auto">Auto: match the video's tone</option><option value="calm">Calm (almost none)</option><option value="medium">Medium</option><option value="high">High energy</option><option value="off">Off</option></select></div>
+        <div><label>Framing for finished clips</label>
+          <select id="framing"><option value="auto">Auto: face crop, whole frame when needed</option><option value="crop">Always crop to the face</option><option value="fit">Always show the whole frame</option></select></div>
         <div><label>Local AI model (Ollama)</label><input type="text" id="llm_model" value="qwen2.5:7b"></div>
       </div>
       <div class="row">
@@ -141,11 +157,13 @@
   </section>
 </main>
 
+<script src="/grade.js"></script>
 <script>
 // ---------------------------------------------------------------- helpers and state
 const $ = id => document.getElementById(id);
 const ARABIC = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
-let jobId = null, poll = null, chosen = null, JOB = null, HOOK_DEFAULT = true;
+let jobId = null, poll = null, chosen = null, JOB = null, HOOK_DEFAULT = true, OUTPUT_DEFAULT = "edited", FRAMING_DEFAULT = "auto";
+const CUTSHOWN = {};
 const picks = {};     // clip index -> Set of ticked unit ids
 const shown = {};     // clip index -> true once its card exists
 const S = {};         // clip index -> {style, layers, ver, dirty, exported}
@@ -212,7 +230,7 @@ function settings() {
     language: txt("language"), instructions: txt("instructions"),
     clarity: num("clarity"), contrast: num("contrast"), saturation: num("saturation"), brightness: num("brightness"), vignette: num("vignette"),
     caption_size: num("caption_size"), caption_words_per_line: num("caption_words_per_line"), hook_seconds: num("hook_seconds"),
-    llm_model: txt("llm_model"), effects: txt("effects"),
+    llm_model: txt("llm_model"), effects: txt("effects"), output: txt("output"), framing: txt("framing"),
     captions: $("captions").checked, face_tracking: $("face_tracking").checked, hook: $("hook").checked
   };
 }
@@ -221,7 +239,7 @@ function settings() {
 $("go").onclick = () => {
   if (!chosen) return;
   const s = settings();
-  HOOK_DEFAULT = s.hook;
+  HOOK_DEFAULT = s.hook; OUTPUT_DEFAULT = s.output; FRAMING_DEFAULT = s.framing;
   if (s.min_seconds >= s.max_seconds) { alert("The shortest clip must be shorter than the longest."); return; }
   const fd = new FormData();
   fd.append("file", chosen);
@@ -277,7 +295,11 @@ function buildCard(c, r) {
       <span class="tag">score ${c.score}/10</span><span class="tag" id="dur${i}"></span>
     </div>
     ${c.problem ? `<div class="note">Reviewer note: ${esc(c.problem)}</div>` : ""}
-    <div class="hookrow">
+    <div class="optrow">
+      <div><label>Output</label><select id="out_${i}"><option value="edited">Finished 9:16 clip</option><option value="cut">Clean cut only (original size, no editing)</option></select></div>
+      <div id="frwrap${i}"><label>Framing</label><select id="fr_${i}"><option value="auto">Auto: face crop, whole frame when needed</option><option value="crop">Always crop to the face</option><option value="fit">Always show the whole frame</option></select></div>
+    </div>
+    <div class="hookrow" id="hookrow${i}">
       <label class="chk"><input type="checkbox" id="hookon${i}" ${HOOK_DEFAULT ? "checked" : ""}> Hook text</label>
       <input type="text" id="h1_${i}" maxlength="60" placeholder="Setup line" value="${esc((c.hook && c.hook.line1) || "")}">
       <input type="text" id="h2_${i}" maxlength="60" placeholder="KEY PHRASE" value="${esc((c.hook && c.hook.line2) || "")}">
@@ -287,10 +309,11 @@ function buildCard(c, r) {
       <label class="u ${c.ids.includes(u.id) ? "" : "off"}" data-u="${u.id}">
         <input type="checkbox" ${c.ids.includes(u.id) ? "checked" : ""}><span style="flex:1">${esc(u.text)}</span><small>${u.dur}s</small>
       </label>`).join("")}</div>
-    <div class="actions"><button id="btn${i}">Cut this clip</button><span class="msg" id="rmsg${i}"></span></div>
+    <div class="actions"><button id="btn${i}">Cut and edit this clip</button><span class="msg" id="rmsg${i}"></span></div>
     <div class="bar hide" id="rbar${i}"><div id="rfill${i}"></div></div>
     <div id="ed${i}"></div>
-    <div id="out${i}"></div>`;
+    <div id="out${i}"></div>
+    <details class="meta" open><summary>Post copy: title, caption and hashtags</summary><div id="meta${i}"></div></details>`;
   $("clips").appendChild(el);
 
   const refresh = () => {
@@ -316,6 +339,10 @@ function buildCard(c, r) {
   ["h1_", "h2_"].forEach(p => $(p + i).oninput = hookCount);
   $("hookon" + i).onchange = () => { if (S[i]) { markDirty(i); paint(i); } };
   hookCount();
+  $("out_" + i).value = OUTPUT_DEFAULT; $("fr_" + i).value = FRAMING_DEFAULT;
+  const syncOutput = () => { const cut = $("out_" + i).value === "cut"; $("hookrow" + i).classList.toggle("hide", cut); $("frwrap" + i).classList.toggle("hide", cut); $("btn" + i).textContent = cut ? "Cut this clip (no editing)" : "Cut and edit this clip"; };
+  $("out_" + i).onchange = syncOutput; syncOutput();
+  buildMeta(i, c.meta);
   $("btn" + i).onclick = () => startRender(i);
 }
 
@@ -323,7 +350,7 @@ function hookValues(i) { return {on: $("hookon" + i).checked, line1: $("h1_" + i
 
 async function startRender(i) {
   $("btn" + i).disabled = true;
-  const body = {ids: [...picks[i]], hook: hookValues(i)};
+  const body = {ids: [...picks[i]], hook: hookValues(i), output: $("out_" + i).value, framing: $("fr_" + i).value};
   if (S[i]) body.style = S[i].style;
   const res = await fetch(`/api/jobs/${jobId}/render/${i}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   if (!res.ok) { $("rmsg" + i).textContent = (await res.json()).detail || "Could not start."; $("btn" + i).disabled = false; return; }
@@ -352,21 +379,106 @@ function updateRender(i, st) {
   $("btn" + i).disabled = picks[i].size === 0;
   if (st.status === "error") { msg.innerHTML = '<span class="err">' + esc(st.error) + "</span>"; if (expBtn) expBtn.disabled = false; return; }
   msg.textContent = "";
+  if (st.mode === "cut") {                                          // clean cut: no editor, just the file
+    if (S[i]) { delete S[i]; $("ed" + i).innerHTML = ""; }
+    const key = "cut" + st.export_ver;
+    if (CUTSHOWN[i] !== key) { CUTSHOWN[i] = key; $("out" + i).innerHTML = exportHtml(i, st, true); wireSave(i); }
+    if (expBtn) expBtn.disabled = false;
+    return;
+  }
+  if (CUTSHOWN[i]) { delete CUTSHOWN[i]; $("out" + i).innerHTML = ""; }
   if (!S[i] || S[i].ver !== st.base_ver) buildEditor(i, st);       // a new cut: rebuild the editor around the new base video
   if (S[i].exported !== st.export_ver) showExport(i, st);
   if (expBtn) expBtn.disabled = false;
 }
 
-function showExport(i, st) {
-  S[i].exported = st.export_ver; S[i].dirty = false;
-  $("dirty" + i).textContent = "";
-  $("out" + i).innerHTML = `
-    <div class="actions"><button id="save${i}">Save to Downloads</button><span class="msg" id="saved${i}">Exported with the settings above.</span></div>
-    <details><summary>Watch the exported file</summary><video controls playsinline style="width:260px;border-radius:12px;margin-top:8px" src="/api/jobs/${jobId}/clip/${i}?v=${st.export_ver}"></video></details>`;
+function exportHtml(i, st, cut) {
+  return `
+    <div class="actions"><button id="save${i}">Save to Downloads</button><span class="msg" id="saved${i}">${cut ? "Clean cut: original size and quality, nothing added." : "Exported with the settings above."}</span></div>
+    <details ${cut ? "open" : ""}><summary>${cut ? "Watch the clip" : "Watch the exported file"}</summary><video controls playsinline style="width:${cut ? 420 : 260}px;max-width:100%;border-radius:12px;margin-top:8px" src="/api/jobs/${jobId}/clip/${i}?v=${st.export_ver}"></video></details>`;
+}
+
+function wireSave(i) {
   $("save" + i).onclick = async () => {
     const r = await fetch(`/api/jobs/${jobId}/save/${i}`, {method: "POST"});
     $("saved" + i).textContent = r.ok ? "Saved in Downloads / Auto Clipper (opened in Finder)" : "Could not save the file.";
   };
+}
+
+function showExport(i, st) {
+  S[i].exported = st.export_ver; S[i].dirty = false;
+  $("dirty" + i).textContent = "";
+  $("out" + i).innerHTML = exportHtml(i, st, false);
+  wireSave(i);
+}
+
+// ---------------------------------------------------------------- post copy: title, caption, hashtags per platform
+const PF = [["tiktok", "TikTok", 60, 150, "Caption"], ["instagram", "Instagram", 60, 300, "Caption"],
+            ["youtube", "YouTube Shorts", 70, 300, "Description"], ["facebook", "Facebook", 70, 200, "Caption"]];
+
+async function copyText(text, btn) {
+  let ok = false;
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); ok = true; } } catch (e) { ok = false; }
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.cssText = "position:fixed;opacity:0;left:-999px";
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+  }
+  const old = btn.dataset.label || btn.textContent;
+  btn.dataset.label = old;
+  btn.textContent = ok ? "Copied" : "Select and press Cmd+C";
+  setTimeout(() => { btn.textContent = old; }, 1500);
+  return ok;
+}
+
+function fillMeta(i, meta) {
+  PF.forEach(([key, , tl, cl]) => {
+    const m = (meta && meta[key]) || {title: "", caption: "", hashtags: []};
+    $(`mt_${key}_${i}`).value = m.title || ""; $(`mc_${key}_${i}`).value = m.caption || ""; $(`mh_${key}_${i}`).value = (m.hashtags || []).join(" ");
+    counts(i, key);
+  });
+}
+
+function counts(i, key) {
+  const p = PF.find(x => x[0] === key);
+  [["t", `mt_${key}_${i}`, p[2]], ["c", `mc_${key}_${i}`, p[3]]].forEach(([k, id, lim]) => {
+    const n = $(id).value.length, el = $(`cnt_${k}_${key}_${i}`);
+    el.textContent = n + "/" + lim; el.classList.toggle("over", n > lim);
+  });
+}
+
+function buildMeta(i, meta) {
+  const host = $("meta" + i);
+  host.innerHTML = `<div class="tabs" style="margin-top:8px">${PF.map((p, k) => `<button class="tab ${k ? "" : "on"}" data-pf="${p[0]}">${p[1]}</button>`).join("")}</div>` +
+    PF.map(([key, , , , capLabel], k) => `
+      <div data-pane="${key}" class="${k ? "hide" : ""}">
+        <div class="mrow"><label>Title <span id="cnt_t_${key}_${i}"></span></label><div class="copyline"><input type="text" id="mt_${key}_${i}"><button class="ghost cp" data-for="mt_${key}_${i}">Copy</button></div></div>
+        <div class="mrow"><label>${capLabel} <span id="cnt_c_${key}_${i}"></span></label><div class="copyline"><textarea id="mc_${key}_${i}" rows="3"></textarea><button class="ghost cp" data-for="mc_${key}_${i}">Copy</button></div></div>
+        <div class="mrow"><label>Hashtags</label><div class="copyline"><input type="text" id="mh_${key}_${i}"><button class="ghost cp" data-for="mh_${key}_${i}">Copy</button></div></div>
+        <div class="actions"><button id="all_${key}_${i}">Copy ${key === "youtube" ? "description + hashtags" : "caption + hashtags"}</button></div>
+      </div>`).join("") +
+    `<div class="actions"><button class="ghost" id="regen${i}">Write new ones</button><span class="msg" id="regmsg${i}"></span></div>`;
+  host.querySelectorAll(".tab").forEach(t => t.onclick = () => {
+    host.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === t));
+    host.querySelectorAll("[data-pane]").forEach(p => p.classList.toggle("hide", p.dataset.pane !== t.dataset.pf));
+  });
+  host.querySelectorAll("button.cp").forEach(b => b.onclick = () => copyText($(b.dataset.for).value, b));
+  PF.forEach(([key]) => {
+    $(`all_${key}_${i}`).onclick = e => copyText(($(`mc_${key}_${i}`).value + "\n\n" + $(`mh_${key}_${i}`).value).trim(), e.target);
+    [`mt_${key}_${i}`, `mc_${key}_${i}`].forEach(id => $(id).oninput = () => counts(i, key));
+  });
+  $("regen" + i).onclick = async () => {
+    $("regen" + i).disabled = true; $("regmsg" + i).textContent = "Writing...";
+    try {
+      const r = await fetch(`/api/jobs/${jobId}/meta/${i}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ids: [...picks[i]]})});
+      const j = await r.json();
+      if (r.ok) { fillMeta(i, j.meta); $("regmsg" + i).textContent = "New copy written."; } else { $("regmsg" + i).textContent = j.detail || "Could not write new copy."; }
+    } catch (e) { $("regmsg" + i).textContent = "Could not reach the app."; }
+    $("regen" + i).disabled = false;
+  };
+  fillMeta(i, meta);
 }
 
 // ---------------------------------------------------------------- the layer editor
@@ -406,12 +518,14 @@ function buildEditor(i, st) {
     <div class="editor">
       <div>
         <div class="stage" id="stage${i}">
-          <video id="vid${i}" src="/api/jobs/${jobId}/base/${i}?v=${st.base_ver}" loop playsinline controls></video>
-          <div class="vig" id="vig${i}"></div>
+          <canvas id="cv${i}" width="360" height="640"></canvas>
+          <video id="vid${i}" class="src" src="/api/jobs/${jobId}/base/${i}?v=${st.base_ver}" loop playsinline preload="auto"></video>
           <div class="capt" id="cap${i}"></div>
           <div class="hookt" id="hk${i}"><div></div><div></div></div>
         </div>
+        <div class="ctrls"><button class="ghost" id="pp${i}">Play</button><input type="range" id="seek${i}" min="0" max="1000" value="0"><span class="msg" id="time${i}">0:00</span></div>
         <div class="note">Live preview. The exported file is rendered at full quality.</div>
+        <div class="note" id="frnote${i}"></div>
         <div class="actions"><button class="ghost" id="rep${i}">Replay from start</button></div>
       </div>
       <div>
@@ -449,7 +563,7 @@ function buildEditor(i, st) {
     root.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === t));
     root.querySelectorAll("[data-p]").forEach(p => p.classList.toggle("hide", p.dataset.p !== t.dataset.t));
   });
-  root.querySelectorAll("input[type=range]").forEach(inp => inp.oninput = () => {
+  root.querySelectorAll("input[type=range][data-k]").forEach(inp => inp.oninput = () => {
     S[i].style[inp.dataset.k] = Number(inp.value) / Number(inp.dataset.f);
     $(`val_${inp.dataset.k}_${i}`).textContent = inp.value;
     markDirty(i); paint(i);
@@ -461,18 +575,24 @@ function buildEditor(i, st) {
     Object.assign(S[i].style, PRESETS[btn.dataset.pre]); syncControls(i); markDirty(i); paint(i);
   });
   const vid = $("vid" + i);
-  vid.addEventListener("timeupdate", () => paint(i));
-  vid.addEventListener("seeked", () => paint(i));
-  vid.addEventListener("play", () => loop(i));
+  ["loadeddata", "timeupdate", "seeked"].forEach(ev => vid.addEventListener(ev, () => { paint(i); updateTime(i); }));
+  vid.addEventListener("play", () => { $("pp" + i).textContent = "Pause"; loop(i); });
+  vid.addEventListener("pause", () => { $("pp" + i).textContent = "Play"; });
+  $("pp" + i).onclick = () => { if (vid.paused) vid.play(); else vid.pause(); };
+  $("seek" + i).oninput = () => { vid.currentTime = (Number($("seek" + i).value) / 1000) * (vid.duration || S[i].layers.duration || 0); };
   $("rep" + i).onclick = () => { vid.currentTime = 0; vid.play(); };
   $("exp" + i).onclick = () => startExport(i);
   $("rst" + i).onclick = () => { S[i].style = Object.assign({}, JOB.style_cfg); syncControls(i); markDirty(i); paint(i); };
+  const L = st.layers || {};
+  $("frnote" + i).textContent = L.framing === "fit" ? "Framing: whole frame on a blurred background." :
+    (L.fit_fraction > 0.02 ? `Framing: ${Math.round(100 * L.fit_fraction)}% of this clip shows the whole frame (no face found, or on-screen text a crop would cut).` :
+    (L.tracking ? "Framing: the speaker's face stays centred." : "Framing: centred crop (face tracking was off or unavailable)."));
   syncControls(i); paint(i);
 }
 
 function syncControls(i) {
   const st = S[i].style, root = $("ed" + i);
-  root.querySelectorAll("input[type=range]").forEach(inp => {
+  root.querySelectorAll("input[type=range][data-k]").forEach(inp => {
     const v = st[inp.dataset.k] * Number(inp.dataset.f);
     inp.value = v; $(`val_${inp.dataset.k}_${i}`).textContent = Math.round(v * 10) / 10;
   });
@@ -484,22 +604,26 @@ function syncControls(i) {
 function markDirty(i) { S[i].dirty = true; $("dirty" + i).textContent = "Changes not exported yet"; }
 function loop(i) { const v = $("vid" + i); paint(i); if (v && !v.paused && !v.ended) requestAnimationFrame(() => loop(i)); }
 
-// ---- live preview of the layers. Same maths as the export: CSS brightness/contrast/saturate, an unsharp-mask clarity, a radial vignette.
-function ensureFilter(i) {
-  let f = $("clar" + i);
-  if (f) return f;
-  const ns = "http://www.w3.org/2000/svg";
-  f = document.createElementNS(ns, "filter");
-  f.setAttribute("id", "clar" + i); f.setAttribute("color-interpolation-filters", "sRGB");
-  f.setAttribute("x", "0"); f.setAttribute("y", "0"); f.setAttribute("width", "1"); f.setAttribute("height", "1");
-  const blur = document.createElementNS(ns, "feGaussianBlur");
-  blur.setAttribute("in", "SourceGraphic"); blur.setAttribute("result", "b"); blur.setAttribute("stdDeviation", "6");
-  const comp = document.createElementNS(ns, "feComposite");
-  comp.setAttribute("in", "SourceGraphic"); comp.setAttribute("in2", "b"); comp.setAttribute("operator", "arithmetic");
-  comp.setAttribute("k1", "0"); comp.setAttribute("k4", "0");
-  f.appendChild(blur); f.appendChild(comp);
-  $("svgdefs").appendChild(f);
-  return f;
+// ---- live preview of the layers. The video layer is drawn onto a canvas and adjusted with grade.js (the same maths the export uses),
+// so it does not depend on the browser supporting video filters. Captions and hook are drawn on top as text layers.
+const PW = 360, PH = 640;
+function drawVideo(i) {
+  const vid = $("vid" + i), cv = $("cv" + i);
+  if (!vid || !cv || vid.readyState < 2) return;
+  const ctx = cv.getContext("2d", {willReadFrequently: true});
+  ctx.drawImage(vid, 0, 0, PW, PH);
+  const p = Grade.params(S[i].style);
+  if (Grade.isNeutral(p)) return;
+  const img = ctx.getImageData(0, 0, PW, PH);
+  Grade.grade(img.data, PW, PH, p);
+  ctx.putImageData(img, 0, 0);
+}
+
+function updateTime(i) {
+  const vid = $("vid" + i); if (!vid) return;
+  const d = vid.duration || S[i].layers.duration || 0, fmt = x => Math.floor(x / 60) + ":" + String(Math.floor(x % 60)).padStart(2, "0");
+  $("time" + i).textContent = fmt(vid.currentTime || 0) + " / " + fmt(d);
+  if (d) $("seek" + i).value = Math.round(1000 * (vid.currentTime || 0) / d);
 }
 
 function previewScale(i) { const w = $("stage" + i).clientWidth; return (w || 300) / 1080; }
@@ -513,14 +637,7 @@ function paint(i, tOverride) {
   const st = S[i].style, vid = $("vid" + i), sc = previewScale(i);
   const t = tOverride !== undefined ? tOverride : vid.currentTime;
 
-  // video layer: adjustments
-  const b = 1 + st.brightness / 200, c = 1 + st.contrast / 100 * 0.5, s = 1 + st.saturation / 100, k = Math.max(0, st.clarity) / 100 * 0.8;
-  const f = ensureFilter(i);
-  f.querySelector("feGaussianBlur").setAttribute("stdDeviation", (24 * sc).toFixed(2));
-  f.querySelector("feComposite").setAttribute("k2", String(1 + k)); f.querySelector("feComposite").setAttribute("k3", String(-k));
-  vid.style.filter = `brightness(${b}) contrast(${c}) saturate(${s})` + (k > 0 ? ` url(#clar${i})` : "");
-  const v = Math.max(0, Math.min(1, st.vignette / 100));
-  $("vig" + i).style.background = v > 0 ? `radial-gradient(ellipse farthest-corner at 50% 50%, rgba(0,0,0,0) 35%, rgba(0,0,0,${0.75 * v}) 100%)` : "none";
+  drawVideo(i);
 
   // caption layer: font, colours, outline, optional box and shadow, highlight, pop-in (same options as the export)
   const cap = $("cap" + i), words = S[i].layers.words || [], n = Math.max(1, Math.round(st.caption_words_per_line));

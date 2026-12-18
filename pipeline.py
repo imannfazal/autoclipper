@@ -25,6 +25,8 @@ DEFAULTS = {
     "whisper_model": "auto",         # auto = large-v3 on GPU, small on CPU
     "max_candidates": 40,            # how many candidate clips the LLM scores
     "face_tracking": True,
+    "output": "edited",              # "edited" = finished 9:16 clip with layers; "cut" = clean cut only (original size, no editing)
+    "framing": "auto",               # auto = face crop, but whole frame when no face / text would be cut; crop; fit
     "hook": True,                    # show an on-screen hook headline at the start of each clip
     "hook_seconds": 2.5,             # how long the hook stays (includes the quick pop-in and fade-out)
     "hook_color": "3B5BFF",          # colour of the punchy second line
@@ -467,48 +469,244 @@ def pick_clips(units, cfg, progress):
 
 # ---------------------------------------------------------------- rendering
 
-def face_center_x(cascade, frame):
-    # x position of the largest face in the frame, or None
+class FaceFinder:
+    """Finds the speaker's face. Uses OpenCV's neural face detector (handles turned heads and profiles) on three overlapping
+    square windows so a wide frame is not squashed; falls back to the classic cascades (front and side views) if the model is missing."""
+
+    def __init__(self):
+        import cv2
+        self.net = None
+        proto = os.path.join(BASE, "models", "deploy.prototxt")
+        model = os.path.join(BASE, "models", "res10_300x300_ssd_iter_140000.caffemodel")
+        try:
+            if os.path.exists(proto) and os.path.exists(model) and hasattr(cv2.dnn, "readNetFromCaffe"):
+                self.net = cv2.dnn.readNetFromCaffe(proto, model)
+        except Exception:
+            self.net = None
+        self.haar = []
+        try:
+            folder = getattr(getattr(cv2, "data", None), "haarcascades", "")
+            for name in ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml"):
+                c = cv2.CascadeClassifier(os.path.join(folder, name))
+                if not c.empty():
+                    self.haar.append(c)
+        except Exception:
+            self.haar = []
+        self.kind = "neural" if self.net is not None else ("cascade" if self.haar else "none")
+        self.available = self.kind != "none"
+
+    def _neural(self, frame):
+        import cv2
+        h, w = frame.shape[:2]
+        s = min(h, w)
+        longest = max(h, w)
+        offsets = [0] if longest <= s * 1.2 else [0, (longest - s) // 2, longest - s]
+        found = []
+        for off in offsets:
+            x, y = (off, 0) if w >= h else (0, off)
+            win = frame[y:y + s, x:x + s]
+            self.net.setInput(cv2.dnn.blobFromImage(cv2.resize(win, (300, 300)), 1.0, (300, 300), (104.0, 177.0, 123.0)))
+            for d in self.net.forward()[0, 0]:
+                if float(d[2]) >= 0.5:
+                    x1, y1, x2, y2 = d[3] * s + x, d[4] * s + y, d[5] * s + x, d[6] * s + y
+                    if (x2 - x1) >= 0.03 * h and (x2 - x1) <= 0.95 * s:
+                        found.append((float(d[2]), (x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1))
+        return found
+
+    def _cascade(self, frame):
+        import cv2
+        h, w = frame.shape[:2]
+        scale = 480.0 / w
+        gray = cv2.equalizeHist(cv2.cvtColor(cv2.resize(frame, (480, int(h * scale))), cv2.COLOR_BGR2GRAY))
+        found = []
+        for c in self.haar:
+            for flip in (False, True):
+                g = cv2.flip(gray, 1) if flip else gray
+                for (x, y, fw, fh) in c.detectMultiScale(g, 1.1, 3, minSize=(32, 32)):
+                    cx = (480 - (x + fw / 2)) if flip else (x + fw / 2)
+                    found.append((0.5, cx / scale, (y + fh / 2) / scale, fw / scale, fh / scale))
+        return found
+
+    def find(self, frame, prev_cx=None):
+        # returns {"cx", "cy", "w", "h"} for the speaker's face, or None. With several faces it prefers the one nearest the last position.
+        faces = self._neural(frame) if self.net is not None else (self._cascade(frame) if self.haar else [])
+        if not faces:
+            return None
+        biggest = max(f[3] * f[4] for f in faces)
+        faces = [f for f in faces if f[3] * f[4] >= 0.4 * biggest]
+        if prev_cx is not None:
+            best = min(faces, key=lambda f: abs(f[1] - prev_cx))
+        else:
+            best = max(faces, key=lambda f: f[0] * f[3] * f[4])
+        return {"cx": best[1], "cy": best[2], "w": best[3], "h": best[4]}
+
+
+def text_lines(frame):
+    # find text-like lines in a frame: character-sized strokes joined into rows. Returns [(x, y, w, h)] in a 640-wide copy, and the scale used
     import cv2
     h, w = frame.shape[:2]
-    scale = 480 / w
-    small = cv2.resize(frame, (480, int(h * scale)))
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    faces = cascade.detectMultiScale(gray, 1.2, 5, minSize=(40, 40))
-    if len(faces) == 0:
-        return None
-    x, _, fw, _ = max(faces, key=lambda f: f[2] * f[3])
-    return (x + fw / 2) / scale
-
-
-def track_segment(cap, cascade, start_f, n_frames, src_w, crop_w, fps, use_tracking):
-    # smoothed crop-centre x for every output frame of one segment
-    import cv2
-    if not use_tracking:
-        return np.full(n_frames, src_w / 2)
-    step = max(1, int(fps // 5))          # look for a face about 5 times per second
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
-    pts = []
-    for k in range(n_frames):
-        if k % step:
-            if not cap.grab():
-                break
+    sw = 640
+    sc = sw / float(w)
+    gray = cv2.cvtColor(cv2.resize(frame, (sw, max(1, int(h * sc))), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 80, 200)
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(edges, connectivity=8)
+    keep = np.zeros(edges.shape, np.uint8)
+    chars = []                                                         # character-sized strokes only: long edges (stripes, borders) are dropped
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if 3 <= bw <= 34 and 5 <= bh <= 34 and area >= 6:
+            keep[labels == i] = 255
+            chars.append((cents[i][0], cents[i][1], bh))
+    if len(chars) < 4:
+        return [], sc
+    rows = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 3)))
+    contours, _ = cv2.findContours(rows, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    carr = np.array(chars)
+    lines = []
+    for c in contours:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bw < 40 or bh < 8 or bh > 45 or bw / float(bh) < 2.5:
             continue
+        inside = carr[(carr[:, 0] >= x) & (carr[:, 0] <= x + bw) & (carr[:, 1] >= y) & (carr[:, 1] <= y + bh)]
+        if len(inside) < 5:
+            continue
+        med = float(np.median(inside[:, 2]))
+        if np.mean(np.abs(inside[:, 2] - med) <= 0.45 * med) < 0.6:    # letters in a line have similar heights
+            continue
+        lines.append((x, y, bw, bh))
+    return lines, sc
+
+
+def text_outside_crop(frame, x0, x1):
+    # True if text-like graphics (a reference box, a lower third, burned-in subtitles) sit where the 9:16 crop [x0, x1] would cut them off
+    lines, sc = text_lines(frame)
+    a, b = x0 * sc, x1 * sc
+    outside_w, count = 0.0, 0
+    for x, y, bw, bh in lines:
+        out = max(0.0, min(bw, a - x)) + max(0.0, min(bw, (x + bw) - b))
+        if out > 0.35 * bw:                                            # a good part of this line is outside the crop
+            outside_w += out
+            count += 1
+    return (count >= 2 and outside_w >= 0.10 * 640) or outside_w >= 0.20 * 640
+
+
+def _runs(flags):
+    # lengths of consecutive True runs as (start, length)
+    runs, start = [], None
+    for i, f in enumerate(list(flags) + [False]):
+        if f and start is None:
+            start = i
+        if not f and start is not None:
+            runs.append((start, i - start))
+            start = None
+    return runs
+
+
+def analyze_segment(cap, finder, start_f, n, fps, src_w, src_h, crop_w, framing, use_faces):
+    # one pass over a segment: where is the face, is anything unsafe to crop, and which layout (0 = face crop, 1 = whole frame) per frame
+    import cv2
+    step = max(1, int(round(fps * 0.2)))                      # look about 5 times a second
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+    idx, cxs, risks = [], [], []
+    prev_cx, k = None, 0
+    while k < n:
         ok, frame = cap.read()
         if not ok:
             break
-        x = face_center_x(cascade, frame)
-        if x is not None:
-            pts.append((k, x))
-    if not pts:
-        return np.full(n_frames, src_w / 2)
-    ks, vs = zip(*pts)
-    centers = np.interp(np.arange(n_frames), ks, vs)
-    win = int(fps * 1.2) | 1              # ~1.2 s moving average = smooth camera, no jitter
-    padded = np.pad(centers, (win // 2, win // 2), mode="edge")
-    centers = np.convolve(padded, np.ones(win) / win, mode="valid")
-    half = crop_w / 2
-    return np.clip(centers, half, src_w - half)
+        det = finder.find(frame, prev_cx) if (use_faces and finder.available and framing != "fit") else None
+        cx = det["cx"] if det else None
+        if cx is not None:
+            prev_cx = cx
+        risk = False
+        if framing == "auto":
+            wc = min(max(cx if cx is not None else src_w / 2.0, crop_w / 2.0), src_w - crop_w / 2.0)
+            risk = text_outside_crop(frame, wc - crop_w / 2.0, wc + crop_w / 2.0)
+        idx.append(k); cxs.append(np.nan if cx is None else cx); risks.append(risk)
+        for _ in range(step - 1):
+            k += 1
+            if k >= n or not cap.grab():
+                break
+        k += 1
+    if not idx:
+        return np.full(n, src_w / 2.0), np.zeros(n, np.uint8), {"fit_fraction": 0.0, "face_fraction": 0.0}
+    idx = np.array(idx); cx = np.array(cxs, float); risk = np.array(risks, bool)
+
+    # short detector dropouts (up to 1 second) keep the last known position
+    face = ~np.isnan(cx)
+    held = cx.copy()
+    gap = 0
+    for i in range(len(cx)):
+        if face[i]:
+            gap = 0
+        elif i > 0 and not np.isnan(held[i - 1]) and gap < 5:
+            held[i] = held[i - 1]; gap += 1
+    has_face = ~np.isnan(held)
+
+    if framing == "fit":
+        fit = np.ones(len(idx), bool)
+    elif framing == "crop":
+        fit = np.zeros(len(idx), bool)
+    else:
+        persistent = np.zeros(len(idx), bool)                  # text must stay for 3 looks in a row (0.6 s) to count
+        for st, ln in _runs(risk):
+            if ln >= 3:
+                persistent[st:st + ln] = True
+        clamped = np.clip(np.nan_to_num(held, nan=src_w / 2.0), crop_w / 2.0, src_w - crop_w / 2.0)
+        cannot_center = has_face & (np.abs(np.nan_to_num(held) - clamped) > 0.2 * crop_w)
+        fit = (~has_face) | persistent | cannot_center
+        if len(fit) >= 5:                                      # smooth out flicker: median of 5, then no layout lasts under 1 second
+            pad = np.pad(fit.astype(int), 2, mode="edge")
+            fit = np.array([np.median(pad[i:i + 5]) >= 1 for i in range(len(fit))])
+        for st, ln in _runs(fit):
+            if ln < 5 and len(fit) > ln:
+                fit[st:st + ln] = False
+        for st, ln in _runs(~fit):
+            if ln < 5 and len(fit) > ln and st > 0:
+                fit[st:st + ln] = True
+
+    frames = np.arange(n)
+    nearest = np.clip(np.searchsorted(idx, frames, side="right") - 1, 0, len(idx) - 1)
+    modes = fit[nearest].astype(np.uint8)
+    known = ~np.isnan(held)
+    if known.any():
+        centers = np.interp(frames, idx[known], held[known])
+        win = int(fps * 0.5) | 1                               # half a second of smoothing keeps the face centred without jitter
+        centers = np.convolve(np.pad(centers, (win // 2, win // 2), mode="edge"), np.ones(win) / win, mode="valid")
+    else:
+        centers = np.full(n, src_w / 2.0)
+    centers = np.clip(centers, crop_w / 2.0, src_w - crop_w / 2.0)
+    return centers, modes, {"fit_fraction": float(modes.mean()), "face_fraction": float(has_face.mean())}
+
+
+def compose_fill(frame, cx, z, crop_w, crop_h, W, H):
+    # the 9:16 face crop (with optional zoom)
+    import cv2
+    src_h, src_w = frame.shape[:2]
+    cw, ch = min(src_w, int(crop_w / z)), min(src_h, int(crop_h / z))
+    x0 = int(max(0, min(src_w - cw, cx - cw / 2)))
+    y0 = (src_h - ch) // 2
+    return cv2.resize(frame[y0:y0 + ch, x0:x0 + cw], (W, H), interpolation=cv2.INTER_CUBIC)
+
+
+def compose_fit(frame, cx, W, H):
+    # the whole frame, uncropped, in the middle of a 9:16 canvas over a blurred, darkened copy of itself
+    import cv2
+    src_h, src_w = frame.shape[:2]
+    bg_w = min(src_w, int(round(src_h * W / float(H))))
+    bx = int(max(0, min(src_w - bg_w, cx - bg_w / 2)))
+    small = cv2.GaussianBlur(cv2.resize(frame[:, bx:bx + bg_w], (W // 8, H // 8), interpolation=cv2.INTER_AREA), (0, 0), 5)
+    out = (cv2.resize(small, (W, H), interpolation=cv2.INTER_LINEAR) * 0.55).astype(np.uint8)
+    fg_h = int(round(src_h * W / float(src_w)))
+    if fg_h >= H:                                              # tall source: fit by height instead
+        fg_w = int(round(src_w * H / float(src_h)))
+        fg = cv2.resize(frame, (fg_w, H), interpolation=cv2.INTER_AREA)
+        x0 = (W - fg_w) // 2
+        out[:, max(0, x0):max(0, x0) + min(W, fg_w)] = fg[:, max(0, -x0):max(0, -x0) + min(W, fg_w)]
+        return out
+    fg = cv2.resize(frame, (W, fg_h), interpolation=cv2.INTER_AREA if src_w > W else cv2.INTER_CUBIC)
+    y0 = (H - fg_h) // 2
+    out[y0:y0 + fg_h] = fg
+    return out
 
 
 # how strong each effect is for each energy level (calm talks get almost nothing, hype videos get the full set)
@@ -683,7 +881,7 @@ class ColorGrade:
             out = cv2.transform(out, self.sat_m)
         if self.k > 0:
             small = cv2.resize(out, (self.W // 4, self.H // 4), interpolation=cv2.INTER_AREA)
-            blur = cv2.resize(cv2.GaussianBlur(small, (0, 0), 6), (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+            blur = cv2.resize(cv2.GaussianBlur(small, (0, 0), 6.0 * self.W / 1080.0), (self.W, self.H), interpolation=cv2.INTER_LINEAR)
             out = cv2.addWeighted(out, 1 + self.k, blur, -self.k, 0)
         if self.mask3 is not None:
             out = cv2.multiply(out, self.mask3, scale=1 / 255.0)
@@ -1027,14 +1225,16 @@ def render_base(units, ids, video_path, job_dir, name, cfg, progress):
         crop_w, crop_h = int(src_h * target), src_h
     else:
         crop_w, crop_h = src_w, int(src_w / target)
-    cascade = None
-    try:
-        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        if cascade.empty():
-            cascade = None
-    except Exception:
-        cascade = None
-    use_tracking = bool(cfg["face_tracking"]) and cascade is not None   # no detector file = centered crop
+    framing = cfg.get("framing", "auto") if cfg.get("framing") in ("auto", "crop", "fit") else "auto"
+    if crop_w >= src_w:                                        # already 9:16 or narrower: nothing to crop
+        framing = "crop"
+    use_faces = bool(cfg["face_tracking"])
+    finder = FaceFinder() if (use_faces and framing != "fit") else None
+    if finder is None:
+        finder = type("NoFinder", (), {"available": False, "kind": "off"})()
+    if framing == "auto" and not finder.available:             # no way to find faces: a centred crop is safer than showing the whole frame everywhere
+        framing = "crop"
+    stats = {"fit": 0.0, "face": 0.0, "n": 0}
 
     cmd = [ff, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
            "-r", str(fps), "-i", "-", "-i", audio_in, "-map", "0:v", "-map", "1:a",
@@ -1047,18 +1247,28 @@ def render_base(units, ids, video_path, job_dir, name, cfg, progress):
     try:
         for seg_i, (lo, hi, _) in enumerate(segs):
             start_f, n = int(round(lo * fps)), int(round((hi - lo) * fps))
-            centers = track_segment(cap, cascade, start_f, n, src_w, crop_w, fps, use_tracking)
+            progress(0.05 + 0.93 * done / max(total_frames, 1), "Finding the speaker and checking the framing...")
+            centers, modes, info = analyze_segment(cap, finder, start_f, n, fps, src_w, src_h, crop_w, framing, use_faces)
+            stats["fit"] += info["fit_fraction"] * n; stats["face"] += info["face_fraction"] * n; stats["n"] += n
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+            fade_left, prev_mode = 0, None
             for k in range(n):
                 ok, frame = cap.read()
                 if not ok:
                     break
                 t = seg_starts[seg_i] + k / fps
-                z = zoom_factor(t, seg_i, k / fps, fx, emph)
-                cw, ch = min(src_w, int(crop_w / z)), min(src_h, int(crop_h / z))
-                x0 = int(max(0, min(src_w - cw, centers[k] - cw / 2)))
-                y0 = (src_h - ch) // 2
-                out = cv2.resize(frame[y0:y0 + ch, x0:x0 + cw], (W, H), interpolation=cv2.INTER_CUBIC)
+                mode, cxk = int(modes[k]), centers[k]
+                z = 1.0 if mode == 1 else zoom_factor(t, seg_i, k / fps, fx, emph)
+                out = compose_fit(frame, cxk, W, H) if mode == 1 else compose_fill(frame, cxk, z, crop_w, crop_h, W, H)
+                if prev_mode is not None and mode != prev_mode:
+                    fade_left = 6                              # a quick cross-fade when the layout changes
+                if fade_left > 0 and prev_mode is not None:
+                    zo = 1.0 if prev_mode == 1 else zoom_factor(t, seg_i, k / fps, fx, emph)
+                    old = compose_fit(frame, cxk, W, H) if prev_mode == 1 else compose_fill(frame, cxk, zo, crop_w, crop_h, W, H)
+                    a_new = (7 - fade_left) / 7.0
+                    out = cv2.addWeighted(old, 1 - a_new, out, a_new, 0)
+                    fade_left -= 1
+                prev_mode = mode
                 if fx["flash"] > 0 and seg_i > 0 and k < 5:          # white flash that fades over 5 frames
                     a = fx["flash"] * (1 - k / 5)
                     out = cv2.addWeighted(out, 1 - a, np.full_like(out, 255), a, 0)
@@ -1078,7 +1288,8 @@ def render_base(units, ids, video_path, job_dir, name, cfg, progress):
         raise PipelineError("FFmpeg failed while rendering: " + err[-300:])
     layers = {"fps": fps, "width": W, "height": H, "duration": round(sum(hi - lo for lo, hi, _ in segs), 3),
               "words": [{"w": w["w"], "s": round(w["s"], 3), "e": round(w["e"], 3)} for w in new_words],
-              "tracking": use_tracking}
+              "tracking": finder.available, "detector": finder.kind, "framing": framing,
+              "fit_fraction": round(stats["fit"] / max(stats["n"], 1), 3), "face_fraction": round(stats["face"] / max(stats["n"], 1), 3)}
     progress(1.0, "Base video ready")
     return {"base": base_path, "layers": layers}
 
@@ -1138,9 +1349,131 @@ def render_clip(units, ids, video_path, job_dir, name, cfg, progress, hook=None)
     out = os.path.join(job_dir, f"{name}.mp4")
     render_final(base["base"], base["layers"], cfg, out, lambda f, m: progress(0.6 + 0.4 * f, m), hook=hook)
     note = ""
-    if cfg["face_tracking"] and not base["layers"]["tracking"]:
+    if cfg["face_tracking"] and not base["layers"]["tracking"] and base["layers"]["framing"] != "fit":
         note = " (face tracking unavailable: centered crop used)"
     progress(1.0, "Done" + note)
+    return out
+
+
+def render_cut(units, ids, video_path, job_dir, name, cfg, progress):
+    # "clean cut" output: just the chosen parts joined together, at the original size and frame rate, no cropping, captions, hook or effects.
+    # Cuts are frame-accurate (re-encoded at high quality) and the audio gets a 30 ms fade at each cut so there are no clicks.
+    ff = find_ffmpeg()
+    segs = build_segments(units, ids)
+    if not segs:
+        raise PipelineError("Nothing is selected for this clip.")
+    info = subprocess.run([ff, "-hide_banner", "-i", video_path], capture_output=True, text=True).stderr
+    has_audio = "Audio:" in info
+    total = sum(hi - lo for lo, hi, _ in segs)
+    parts, labels = [], ""
+    for i, (lo, hi, _) in enumerate(segs):
+        d = hi - lo
+        f = min(0.03, d / 4)
+        parts.append(f"[0:v]trim=start={lo:.3f}:end={hi:.3f},setpts=PTS-STARTPTS[v{i}]")
+        labels += f"[v{i}]"
+        if has_audio:
+            parts.append(f"[0:a]atrim=start={lo:.3f}:end={hi:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={f:.3f},afade=t=out:st={d - f:.3f}:d={f:.3f}[a{i}]")
+            labels += f"[a{i}]"
+    parts.append(f"{labels}concat=n={len(segs)}:v=1:a={1 if has_audio else 0}[v]" + ("[a]" if has_audio else ""))
+    out = os.path.join(job_dir, f"{name}.mp4")
+    cmd = [ff, "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", video_path, "-filter_complex", ";".join(parts), "-map", "[v]"]
+    if has_audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
+    progress(0.02, "Cutting the clip...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            try:
+                done = int(line.split("=")[1]) / 1e6
+                progress(min(0.98, 0.02 + 0.96 * done / max(total, 0.1)), f"Cutting the clip... {min(99, int(100 * done / max(total, 0.1)))}%")
+            except ValueError:
+                pass
+    err = proc.stderr.read()
+    proc.wait()
+    if proc.returncode != 0 or not os.path.exists(out):
+        raise PipelineError("FFmpeg failed while cutting: " + err[-300:])
+    progress(1.0, "Done")
+    return out
+
+
+# ---------------------------------------------------------------- post copy: title, caption and hashtags per platform
+
+# limits and sweet spots (2026 guidance): TikTok shows ~80-100 characters before "more", Instagram ~125, YouTube titles hard-capped at 100
+PLATFORMS = {
+    "tiktok":    {"title": 60, "caption": 150, "tags": (3, 5)},
+    "instagram": {"title": 60, "caption": 300, "tags": (3, 5)},
+    "youtube":   {"title": 70, "caption": 300, "tags": (2, 3)},
+    "facebook":  {"title": 70, "caption": 200, "tags": (1, 3)},
+}
+
+
+def _trim(text, limit):
+    # collapse whitespace and cut at a word boundary without exceeding the limit
+    t = " ".join(str(text or "").replace("\r", "").split(" ")).strip()
+    t = re.sub(r"[ \t]+", " ", t)
+    if len(t) <= limit:
+        return t
+    cut = t[:limit].rsplit(" ", 1)[0].rstrip(",;:-")
+    return (cut if len(cut) > limit * 0.5 else t[:limit]).rstrip()
+
+
+def _tags(raw, count, must=None):
+    # clean a hashtag list: no spaces or punctuation, a leading #, no duplicates, within the platform's count
+    out, seen = [], set()
+    items = raw if isinstance(raw, list) else re.split(r"[\s,]+", str(raw or ""))
+    for t in ([must] if must else []) + list(items):
+        t = re.sub(r"[^\w]", "", str(t or ""), flags=re.UNICODE)
+        if 2 <= len(t) <= 30 and not t.isdigit() and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append("#" + t)
+    return out[:count[1]]
+
+
+def _fallback_meta(units, ids, clip, hook):
+    # simple copy built from the clip's own words, used when the AI gives nothing usable
+    title = _trim((hook or {}).get("line2") or clip.get("title") or "New clip", 60)
+    first = " ".join(units[i]["text"] for i in ids).split(". ")[0]
+    words = [re.sub(r"[^\w]", "", w) for w in (clip.get("title", "") + " " + title).split()]
+    tags = [w for w in words if len(w) >= 5]
+    return title, _trim(first, 140), tags
+
+
+def make_metadata(units, ids, clip, cfg):
+    # one AI call per clip returning title, caption/description and hashtags for TikTok, Instagram, YouTube Shorts and Facebook
+    script = " ".join(units[i]["text"] for i in ids)[:2000]
+    prompt = f"""You write social media copy for a short vertical video. Write in the same language the speaker uses (hashtags may be in English).
+
+Hard rules:
+- Use ONLY what the script actually says. Never invent facts, numbers, names, quotes, or promises. Never add Quran, hadith, or other source references that are not in the script.
+- Be respectful and accurate for religious or sensitive topics. No clickbait that misrepresents the clip. No fake urgency.
+- The first line of every caption must be a hook, because feeds cut captions after about 80 to 125 characters.
+
+Per platform:
+- tiktok: title = on-screen headline (max 60 characters). caption = casual, max 150 characters, ends with a question or call to action. 3 to 5 hashtags.
+- instagram: title = headline (max 60 characters). caption = 2 to 3 short lines, max 300 characters, hook first, ends with a save or share call to action. 3 to 5 hashtags.
+- youtube: title = clear, keyword-rich, 60 to 70 characters (never over 100). caption = the video description, 2 to 3 sentences, max 300 characters. 2 or 3 hashtags, one of them #Shorts.
+- facebook: title = headline (max 70 characters). caption = 1 to 2 conversational sentences, max 200 characters. 1 to 3 hashtags.
+
+Script:
+<<<
+{script}
+>>>
+Return JSON only, exactly this shape:
+{{"tiktok": {{"title": "", "caption": "", "hashtags": []}}, "instagram": {{"title": "", "caption": "", "hashtags": []}}, "youtube": {{"title": "", "caption": "", "hashtags": []}}, "facebook": {{"title": "", "caption": "", "hashtags": []}}}}"""
+    r = ask_json(cfg["llm_model"], prompt, temperature=0.5)
+    if not isinstance(r, dict):
+        r = {}
+    f_title, f_cap, f_tags = _fallback_meta(units, ids, clip, clip.get("hook"))
+    out = {}
+    for name, lim in PLATFORMS.items():
+        p = r.get(name) if isinstance(r.get(name), dict) else {}
+        title = _trim(p.get("title"), lim["title"]) or f_title
+        caption = _trim(p.get("caption") or p.get("description"), lim["caption"]) or f_cap
+        tags = _tags(p.get("hashtags"), lim["tags"], must="Shorts" if name == "youtube" else None)
+        if len(tags) < lim["tags"][0]:
+            tags = _tags(tags + f_tags, lim["tags"], must="Shorts" if name == "youtube" else None)
+        out[name] = {"title": title, "caption": caption, "hashtags": tags}
     return out
 
 
@@ -1164,7 +1497,10 @@ def analyze(video_path, cfg, progress):
     progress(0.95, "Writing hook headlines...")
     for c in clips:
         c["hook"] = make_hook(units, c["ids"], c, cfg)
-    progress(0.97, "Reading the video's tone for effects...")
+    progress(0.96, "Writing titles, captions and hashtags...")
+    for c in clips:
+        c["meta"] = make_metadata(units, c["ids"], c, cfg)
+    progress(0.98, "Reading the video's tone for effects...")
     style = detect_style(units, cfg)
     progress(1.0, "Clips ready")
     return units, clips, language, style

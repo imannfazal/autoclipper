@@ -64,10 +64,20 @@ def selftest():
     check("bundled fonts", fonts_exist)
 
     def detector():
-        import cv2
-        c = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        assert not c.empty(), "face detector file missing"
-    check("face detector", detector, optional=True)
+        f = pipeline.FaceFinder()
+        assert f.available, "no face detector could be loaded"
+        assert f.kind == "neural", "the neural face model did not load, using the weaker backup (" + f.kind + ")"
+    check("face detector", detector, optional=(sys.platform != "darwin"))      # strict on the Mac build, where it must load
+
+    def model_files():
+        for f in ("deploy.prototxt", "res10_300x300_ssd_iter_140000.caffemodel"):
+            assert os.path.exists(os.path.join(pipeline.BASE, "models", f)), f + " missing"
+    check("face model files bundled", model_files)
+
+    def text_finder():
+        import numpy as np
+        pipeline.text_lines(np.zeros((360, 640, 3), np.uint8))
+    check("on-screen text detector", text_finder)
 
     def vad_model():
         import faster_whisper

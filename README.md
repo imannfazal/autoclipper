@@ -35,16 +35,21 @@ The app walks you through it:
 
 ## Using it
 
-1. Drop in a video, set clip count, length and your instructions, press **Find the best clips**.
-2. Each clip lists its sentences and a hook. Untick sentences you do not want, edit the hook text, press **Cut this clip**.
-3. The **layer editor** opens under the clip. The video, the captions and the hook are separate layers, and you adjust them live in the preview:
-   - **Adjust** (video layer only): Clarity, Contrast, Saturation, Brightness, Vignette. Defaults are clarity 60, contrast 10, saturation 10, vignette 20; change the starting values under "Starting look" before you upload, or per clip in the editor.
-   - **Captions**: show or hide, size, height, words per line, outline, uppercase, highlight the spoken word and its colour.
-   - **Hook**: size, vertical position, how long it stays, colour (the text itself is edited in the clip's card).
-4. Press **Export with these settings**. Re-exporting is quicker than the first cut because the cutting and face tracking are not redone, but it still takes about as long as the clip itself.
-5. Press **Save to Downloads**. Files land in `Downloads/Auto Clipper`.
+1. Drop in a video. Choose **What do you want?**:
+   - **Finished 9:16 clips**: reframed, captioned, with hook and effects, and a layer editor (below).
+   - **Just the best clips, cleanly cut**: the original size, frame rate and quality, no cropping or captions or effects. Frame-accurate cuts with a tiny audio fade at each join.
+2. Press **Find the best clips**. Each clip lists its sentences, a hook, and **post copy**. Untick sentences you do not want, then press the cut button. You can choose Output and Framing per clip.
+3. For finished clips, the **layer editor** opens: video, captions and hook are separate layers adjusted live (Adjust, Captions, Hook tabs). Press **Export with these settings** to re-render the layers quickly. **Save to Downloads** puts the file in `Downloads/Auto Clipper`.
 
-The preview uses the same maths as the export (the same formulas for brightness, contrast, saturation, clarity and vignette), but it is drawn by the browser, so tiny differences in text spacing are possible. The exported file is the truth. Adjustments touch the video only, so captions and hook stay crisp white.
+### Framing (finished clips)
+
+- **Auto** (default): the 9:16 crop follows the speaker's face and keeps it centred, including turned heads and profiles (a neural face detector, checked about five times a second). It switches to the **whole frame on a blurred 9:16 background** when there is no face, or when on-screen text (a reference box, a lower third, burned-in subtitles) would be cut off by the crop. Layout changes cross-fade and never flicker (each layout lasts at least a second).
+- **Always crop to the face** or **Always show the whole frame** override it per clip.
+- Limits: with two people in view it follows the one nearest the last position, not necessarily whoever is speaking. Text detection looks for text-like lines, so busy backgrounds with lots of writing (bookshelves) can trigger the whole-frame layout more often than needed; switch that clip to "Always crop to the face".
+
+### Post copy
+
+Every clip comes with a title, caption (or description) and hashtags for **TikTok, Instagram, YouTube Shorts and Facebook**, each with its own Copy button and a "caption + hashtags" button. They are written from what the clip actually says, in the speaker's language. They follow current guidance (about 80 to 125 characters show before "more" on TikTok and Instagram, YouTube titles are capped at 100, Instagram does best with 3 to 5 hashtags, YouTube gets #Shorts). Edit anything, or press **Write new ones**. Read them before posting: the AI can overstate, and it is told never to invent facts or add source references.
 
 ## Effects (matched to the video's tone)
 
@@ -73,6 +78,10 @@ Pick a one-click style in the **Captions** tab (Simple, Bold, Karaoke, Box, Pop)
 - Size, height from the bottom, and words per line.
 
 Urdu and Arabic always use Noto Sans Arabic (right-to-left, letters properly joined), so the font choice only applies to Latin-script text. All fonts are in `fonts/` with their open licences.
+
+## Face detector
+
+Speaker tracking uses OpenCV's SSD ResNet-10 face detector (files in `models/`, see `models/README.txt`).
 
 ## Limits
 
