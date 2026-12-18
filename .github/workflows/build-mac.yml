@@ -33,7 +33,7 @@ jobs:
       - name: Package the app
         run: |
           pyinstaller --noconfirm --windowed --name "Auto Clipper" \
-            --add-data "static:static" --add-data "fonts:fonts" \
+            --add-data "static:static" --add-data "fonts:fonts" --add-data "models:models" \
             --collect-all faster_whisper --collect-all ctranslate2 --collect-all av \
             --collect-all onnxruntime --collect-all imageio_ffmpeg --collect-all webview \
             --collect-data cv2 --collect-submodules uvicorn \
